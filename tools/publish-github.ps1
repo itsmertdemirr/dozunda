@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Owner = 'itsmertdemirr',
     [string]$RepositoryName = 'dozunda',
@@ -181,11 +181,39 @@ try {
     }
 
     Write-Step 'GitHub hesabi dogrulaniyor'
-    $authStatus = Invoke-Probe gh auth status --hostname github.com
+
+    # GH_TOKEN/GITHUB_TOKEN, GitHub CLI'nin Windows kimlik kasasinda saklanan
+    # tarayici oturumundan daha onceliklidir. Sinirli bir PAT depo olusturma
+    # yetkisini engelleyebilecegi icin bu interaktif yayin aracinda yalnizca
+    # proses kapsaminda temizlenir; kullanicinin kalici ayarlari degistirilmez.
+    $clearedTokenNames = @()
+    foreach ($tokenName in @('GH_TOKEN', 'GITHUB_TOKEN')) {
+        if (Test-Path "Env:$tokenName") {
+            Remove-Item "Env:$tokenName" -ErrorAction SilentlyContinue
+            $clearedTokenNames += $tokenName
+        }
+    }
+    if ($clearedTokenNames.Count -gt 0) {
+        Write-Host "[UYARI] Ortam tokenlari bu yayin islemi icin devre disi birakildi: $($clearedTokenNames -join ', ')" -ForegroundColor Yellow
+        Write-Host '[BILGI] GitHub CLI kimlik kasasindaki tarayici oturumu kullanilacak.' -ForegroundColor DarkGray
+    }
+
+    # Yalnizca aktif hesabi kontrol et. Gecersiz, pasif eski hesaplar bu
+    # kontrolun basarisiz sayilmasina neden olmamali.
+    $authStatus = Invoke-Probe gh auth status --active --hostname github.com
     if ($authStatus.ExitCode -ne 0) {
         Write-Host 'GitHub CLI oturumu bulunamadi veya gecersiz. Tarayici ile giris baslatiliyor.' -ForegroundColor Yellow
         Write-Host 'Tarayicida itsmertdemirr hesabini secin ve yetkilendirmeyi tamamlayin.' -ForegroundColor Yellow
-        Invoke-Checked gh auth login --hostname github.com --git-protocol https --web
+        Invoke-Checked gh auth login --hostname github.com --git-protocol https --web --scopes repo,workflow
+        $authStatus = Invoke-Probe gh auth status --active --hostname github.com
+    }
+
+    # CI dosyasi .github/workflows altinda oldugu icin kayitli OAuth
+    # oturumunda workflow kapsamini garanti et.
+    $authText = (($authStatus.Output | ForEach-Object { $_.ToString() }) -join "`n")
+    if ($authText -notmatch '(?i)(^|[^a-z])workflow([^a-z]|$)') {
+        Write-Host 'GitHub Actions dosyasini yayinlamak icin workflow yetkisi ekleniyor.' -ForegroundColor Yellow
+        Invoke-Checked gh auth refresh --hostname github.com --scopes workflow --clipboard
     }
 
     Invoke-Checked gh auth setup-git
@@ -287,7 +315,15 @@ try {
     if (-not $repositoryExists) {
         $visibilityFlag = if ($Visibility -eq 'private') { '--private' } else { '--public' }
         Write-Step "GitHub deposu olusturuluyor: $fullRepository"
-        Invoke-Checked gh repo create $fullRepository $visibilityFlag --source=. --remote=origin --description $Description --push
+        $createProbe = Invoke-Probe gh repo create $fullRepository $visibilityFlag --source=. --remote=origin --description $Description --push
+        if ($createProbe.ExitCode -ne 0) {
+            $createDetails = (($createProbe.Output | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+            if ($createDetails -match 'Resource not accessible by personal access token|createRepository') {
+                throw "GitHub depo olusturma istegi sinirli bir token tarafindan reddedildi. Script ortam tokenlarini temizlemis olsa da aktif GitHub CLI oturumunun 'repo' yetkisini yenilemesi gerekiyor. 'gh auth refresh -h github.com -s repo,workflow --clipboard' komutunu calistirip yeniden deneyin.`n$createDetails"
+            }
+            throw "GitHub deposu olusturulamadi.`n$createDetails"
+        }
+        $createProbe.Output | ForEach-Object { Write-Host $_ }
     }
     else {
         Write-Host "Depo zaten var; mevcut depo guncellenecek: $fullRepository" -ForegroundColor Yellow
